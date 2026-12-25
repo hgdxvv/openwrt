@@ -1,8 +1,6 @@
 name: build-kmod-fuse-ipq60xx
 
-# è§¦åæ¹å¼äºéä¸ï¼
-#   1) æå¨ï¼ä»åº â Actions â æ¬ workflow â Run workflow
-#   2) æ¨é tagï¼git tag build-fuse-1 && git push origin build-fuse-1
+# Trigger: manual via Actions -> Run workflow, or push a tag build-fuse-*
 on:
   workflow_dispatch:
   push:
@@ -34,25 +32,25 @@ jobs:
       - name: Checkout OpenWrt pinned 6.12.93 commit
         uses: actions/checkout@v4
         with:
-          # ç´æ¥æå®æ¹ openwrt/openwrt åºå®æäº¤ï¼åºå®åæ ¸ 6.12.93
+          # Pin official openwrt/openwrt commit, kernel 6.12.93
           repository: openwrt/openwrt
-          ref: 312116bda99988dc62d5b656bdbbbadc2a2fa
+          ref: 312116bda99988dc62d5b656b1fbdbbbadc2a2fa
           fetch-depth: 1
           path: src
 
       - name: Apply toolchain port (GCC 13.3.0 / Binutils 2.42)
-        # è¦ç defaults ç working-directory: srcï¼æ¬æ­¥éä» workspace æ ¹å¼ç¨ fork/ ä¸ src/
+        # Override defaults working-directory: src; this step uses workspace root
         working-directory: ${{ github.workspace }}
         run: |
           echo '=== workspace ==='; ls -la "$GITHUB_WORKSPACE" || true
           echo '=== fork ==='; ls -la "$GITHUB_WORKSPACE/fork" || true
-          # è§£å 2410 çº¿å·¥å·é¾ï¼GCC 13.3.0ãBinutils 2.42ï¼çæ¬å®ä¹/hash/è¡¥ä¸ï¼
+          # Extract 2410-line toolchain: GCC 13.3.0, Binutils 2.42 (version/hash/patches)
           tar xzf fork/toolchain-port.tar.gz -C src/toolchain --strip-components=1
-          echo '=== ç§»æ¤åçæ¬æ ¸å¯¹ ==='
+          echo '=== ported versions ==='
           grep -n '13.3.0' src/toolchain/gcc/Config.version src/toolchain/gcc/common.mk
           grep -n '2.42' src/toolchain/binutils/Config.in src/toolchain/binutils/Config.version src/toolchain/binutils/Makefile
-          echo "GCC è¡¥ä¸æ°: $(ls src/toolchain/gcc/patches-13.x/ | wc -l)"
-          echo "Binutils è¡¥ä¸æ°: $(ls src/toolchain/binutils/patches/2.42/ | wc -l)"
+          echo "GCC patches: $(ls src/toolchain/gcc/patches-13.x/ | wc -l)"
+          echo "Binutils patches: $(ls src/toolchain/binutils/patches/2.42/ | wc -l)"
 
       - name: Free runner disk space
         run: |
@@ -96,7 +94,7 @@ jobs:
           EOF
           make defconfig
 
-          echo '=== å³é®éç½®æ ¸å¯¹ ==='
+          echo '=== key config ==='
           grep -E 'CONFIG_GCC_VERSION|CONFIG_BINUTILS_VERSION|CONFIG_TARGET_qualcommax_ipq60xx_DEVICE_jdcloud_re-cs-02|CONFIG_TARGET_PROFILE|CONFIG_PACKAGE_kmod-fuse|CONFIG_TARGET_ARCH_PACKAGES' .config
 
       - name: Download source packages
@@ -113,7 +111,7 @@ jobs:
 
       - name: Build kmod-fuse (kernel module feed)
         run: |
-          # kmod-fuse å½å± package/kernel/linux è¿ä¸ª feedï¼æ²¡æç¬ç«åç®å½
+          # kmod-fuse belongs to package/kernel/linux feed, no standalone package dir
           make package/kernel/linux/compile -j2 V=s
 
       - name: Inspect build output tree
@@ -128,24 +126,25 @@ jobs:
       - name: Locate ko and package, verify kernel version
         run: |
           set -e
-          # åæ ¸æºç æ å®æµä¸º build_dir/target-aarch64_cortex-a53_musl/linux-qualcommax_ipq60xx/linux-6.12.93/
+          # Kernel source tree: build_dir/target-aarch64_cortex-a53_musl/linux-qualcommax_ipq60xx/linux-6.12.93/
           KO=$(find build_dir -name 'fuse.ko' -path '*fs/fuse/fuse.ko' | head -1)
           [ -z "$KO" ] && KO=$(find build_dir -name 'fuse.ko' | head -1)
           echo "KO=$KO"
           if [ -z "$KO" ]; then
-            echo 'fuse.ko not foundï¼dump build_dir/fs ä¸ bin ç»æï¼'
+            echo 'fuse.ko not found; dump build_dir/fs and bin:'
             find build_dir -maxdepth 6 -path '*fs/fuse*' -print || true
             find bin -maxdepth 4 -type d -print || true
             exit 1
           fi
 
-          # æ¬ç OpenWrt ç¨ apk-tools v3ï¼äº§ç©ä¸º .apkï¼ä¸æ¯ .ipkï¼ï¼å¼å®¹ä¸¤ç§åç¼ååº
+          # This OpenWrt uses apk-tools v3, product is .apk (not .ipk); accept both suffixes
           PKG=$(find bin -name 'kmod-fuse-*' \( -name '*.apk' -o -name '*.ipk' \) | head -1)
           echo "PKG=$PKG"
 
-          # OpenWrt é»è®¤ CONFIG_MODULE_STRIPPED=yï¼modpost ä¸å¾ ko .modinfo å vermagic/nameï¼
-          # åæ ¸å è½½æ¶ä¹è·³è¿ vermagic æ ¡éªãæè£¸ ko modinfo æ  vermagic å­æ®µæ¯å®æ¹ç¦èº«æ­£å¸¸å½¢æï¼
-          # ä¸è½ææ¡é¢ Linux æ¨¡åæ åå¼ºæ ¡éª ko å vermagicãçæ¬å¹éä»¥åæ ¸çæç .vermagic ä¸ºåã
+          # OpenWrt default CONFIG_MODULE_STRIPPED=y: modpost does not write
+          # vermagic/name into ko .modinfo, and kernel load skips vermagic check.
+          # A bare ko with no vermagic field is normal upstream slimmed shape.
+          # Do NOT hard-validate vermagic inside the ko; match version by kernel .vermagic.
           VERMAGIC_FILE=$(find build_dir -path '*linux-6.12.93*' -name '.vermagic' | head -1)
           echo "VERMAGIC_FILE=$VERMAGIC_FILE"
           if [ -n "$VERMAGIC_FILE" ]; then
@@ -153,31 +152,31 @@ jobs:
             echo "KERNEL_VERMAGIC=$KVERMAGIC"
             case "$KVERMAGIC" in
               *"6.12.93"*) echo 'kernel vermagic OK' ;;
-              *) echo "åæ ¸ .vermagic ä¸å« 6.12.93ï¼ç»æ­¢"; exit 1 ;;
+              *) echo "kernel .vermagic does not contain 6.12.93, abort"; exit 1 ;;
             esac
           else
-            echo 'è­¦åï¼æªæ¾å° .vermagicï¼è·³è¿åæ ¸çæ¬ä¸²æ ¸å¯¹'
+            echo 'WARN: .vermagic not found, skip kernel version string check'
           fi
 
-          echo '=== modinfo è£¸ koï¼STRIPPED ä¸ vermagic/name å¯è½ä¸ºç©ºï¼å±æ­£å¸¸ï¼ ==='
+          echo '=== modinfo bare ko (vermagic/name may be empty under STRIPPED) ==='
           modinfo "$KO" | grep -E 'filename|alias|vermagic|depends|name|author|license|arch' || true
 
-          # è§£å¼ apk åæç»å®è£ç¨çåé¨ ko æ ¸å¯¹ï¼apk ä¸º gzip tarï¼
+          # Unpack apk to inspect the final installed ko inside (apk is gzip tar)
           if [ -n "$PKG" ]; then
             rm -rf /tmp/kmod-extract && mkdir -p /tmp/kmod-extract
             tar -xzf "$PKG" -C /tmp/kmod-extract
             PKG_KO=$(find /tmp/kmod-extract -name '*.ko' | head -1)
             echo "PKG_KO=$PKG_KO"
             if [ -z "$PKG_KO" ]; then
-              echo 'apk åæªæ¾å° koï¼ååºåç»æï¼'; find /tmp/kmod-extract -print || true; exit 1
+              echo 'no ko inside apk; list package tree:'; find /tmp/kmod-extract -print || true; exit 1
             fi
-            echo '=== modinfo apk å ko ==='
+            echo '=== modinfo ko inside apk ==='
             modinfo "$PKG_KO" | grep -E 'filename|alias|vermagic|depends|name|author|license|arch' || true
-            # åè½å«åå¿é¡»å­å¨ï¼fuse è®¾å¤è¡¨
-            modinfo "$PKG_KO" | grep -q 'devname:fuse' || { echo 'apk å ko ç¼º devname:fuse å«åï¼ç»æ­¢'; exit 1; }
+            # Functional alias must exist: fuse device table
+            modinfo "$PKG_KO" | grep -q 'devname:fuse' || { echo 'ko inside apk missing devname:fuse alias, abort'; exit 1; }
           fi
 
-          # çå­è·¯å¾ä¾åç»­ä¸ä¼ ï¼ç»å¯¹è·¯å¾ï¼è§é¿ artifact ç¸å¯¹æ ¹ç®å½è§£æï¼
+          # Keep absolute paths for later upload
           echo "KO_PATH=$PWD/$KO" >> "$GITHUB_ENV"
           [ -n "$PKG" ] && echo "PKG_PATH=$PWD/$PKG" >> "$GITHUB_ENV"
           [ -n "$VERMAGIC_FILE" ] && echo "VERMAGIC_PATH=$PWD/$VERMAGIC_FILE" >> "$GITHUB_ENV"
@@ -193,10 +192,10 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
-# å¤æ³¨ï¼å·¥å·é¾å·²å¯¹é½ç°ç½çº¿ï¼ä½ä»éå®æµï¼ï¼
-# - ç°ç½ BleachWrtï¼GCC 13.3.0 / Binutils 2.42ï¼åæ ¸ 6.12.93ï¼ABI åå¸ b2cb1febâ¦
-# - æ¬ workflow éè¿ toolchain-port å å  2410 çº¿ GCC 13.3.0 / Binutils 2.42 å®ä¹ä¸è¡¥ä¸ã
-# - æ¨¡åå è½½æ ¡éª vermagicï¼ä¸å« GCC å°çæ¬ï¼ãdependsãç¬¦å· CRCï¼CRC ç±åæ ¸æºç  + .config å³å®ã
-#   æ³¨æ main/2410 é»è®¤ CONFIG_MODVERSIONS å³é­ï¼æ  CRC æ¯å¯¹ï¼ãMODULE_FORCE_LOAD å³é­ã
-#   å³ä½¿ vermagic éè¿ï¼ä»éå¨è·¯ç±å¨ä¾§ insmod éªè¯ï¼è¥æ¥ invalid module format æ
-#   "disagrees about version of symbol"ï¼å³ç¬¦å· CRC / ABI ä¸ä¸è´ï¼æ­¤åä¸å¯ç¨ã
+# Notes (toolchain aligned to live image, still needs on-device test):
+# - Live BleachWrt: GCC 13.3.0 / Binutils 2.42, kernel 6.12.93, ABI hash b2cb1feb...
+# - This workflow ports 2410-line GCC 13.3.0 / Binutils 2.42 definitions and patches via toolchain-port.
+# - Module load checks vermagic (GCC minor not included), depends, symbol CRC; CRC depends on kernel source + .config.
+# - main/2410 default CONFIG_MODVERSIONS off (no CRC compare), MODULE_FORCE_LOAD off.
+# - Even if vermagic passes, insmod on the router is still required; invalid module format or
+#   "disagrees about version of symbol" means symbol CRC / ABI mismatch and the package is unusable.
