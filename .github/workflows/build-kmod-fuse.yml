@@ -21,14 +21,34 @@ jobs:
     runs-on: ubuntu-22.04
     timeout-minutes: 360
 
+    defaults:
+      run:
+        working-directory: src
+
     steps:
+      - name: Checkout fork (workflow + toolchain-port)
+        uses: actions/checkout@v4
+        with:
+          path: fork
+
       - name: Checkout OpenWrt pinned 6.12.93 commit
         uses: actions/checkout@v4
         with:
-          # 直接拉官方 openwrt/openwrt 固定提交，避免 fork 缺历史提交
+          # 直接拉官方 openwrt/openwrt 固定提交，固定内核 6.12.93
           repository: openwrt/openwrt
           ref: 312116bda99988dc62d5b656b1fbdbbbadc2a2fa
           fetch-depth: 1
+          path: src
+
+      - name: Apply toolchain port (GCC 13.3.0 / Binutils 2.42)
+        run: |
+          # 解压 2410 线工具链：GCC 13.3.0、Binutils 2.42（版本定义/hash/补丁）
+          tar xzf fork/toolchain-port.tar.gz -C src/toolchain --strip-components=1
+          echo '=== 移植后版本核对 ==='
+          grep -n '13.3.0' src/toolchain/gcc/Config.version src/toolchain/gcc/common.mk
+          grep -n '2.42' src/toolchain/binutils/Config.in src/toolchain/binutils/Config.version src/toolchain/binutils/Makefile
+          echo "GCC 补丁数: $(ls src/toolchain/gcc/patches-13.x/ | wc -l)"
+          echo "Binutils 补丁数: $(ls src/toolchain/binutils/patches/2.42/ | wc -l)"
 
       - name: Free runner disk space
         run: |
@@ -47,7 +67,7 @@ jobs:
       - name: Cache OpenWrt download cache
         uses: actions/cache@v4
         with:
-          path: dl
+          path: src/dl
           key: openwrt-dl-ipq60xx-6.12.93
           restore-keys: |
             openwrt-dl-ipq60xx-
@@ -57,9 +77,13 @@ jobs:
           ./scripts/feeds update -a
           ./scripts/feeds install -a || true
 
-      - name: Write .config for RE-CS-02 and kmod-fuse
+      - name: Write .config for RE-CS-02, kmod-fuse, GCC 13.3.0 / Binutils 2.42
         run: |
           cat > .config <<'EOF'
+          CONFIG_DEVEL=y
+          CONFIG_TOOLCHAINOPTS=y
+          CONFIG_GCC_USE_VERSION_13=y
+          CONFIG_BINUTILS_USE_VERSION_2_42=y
           CONFIG_TARGET_qualcommax=y
           CONFIG_TARGET_qualcommax_ipq60xx=y
           CONFIG_TARGET_qualcommax_ipq60xx_DEVICE_jdcloud_re-cs-02=y
@@ -69,7 +93,7 @@ jobs:
           make defconfig
 
           echo '=== 关键配置核对 ==='
-          grep -E 'CONFIG_TARGET_qualcommax_ipq60xx_DEVICE_jdcloud_re-cs-02|CONFIG_TARGET_PROFILE|CONFIG_PACKAGE_kmod-fuse|CONFIG_TARGET_ARCH_PACKAGES|CONFIG_GCC_VERSION|CONFIG_BINUTILS_VERSION' .config
+          grep -E 'CONFIG_GCC_VERSION|CONFIG_BINUTILS_VERSION|CONFIG_TARGET_qualcommax_ipq60xx_DEVICE_jdcloud_re-cs-02|CONFIG_TARGET_PROFILE|CONFIG_PACKAGE_kmod-fuse|CONFIG_TARGET_ARCH_PACKAGES' .config
 
       - name: Download source packages
         run: make download -j2
@@ -88,19 +112,35 @@ jobs:
           # kmod-fuse 归属 package/kernel/linux 这个 feed，没有独立包目录
           make package/kernel/linux/compile -j2 V=s
 
-      - name: Locate ko and ipk, verify vermagic
+      - name: Inspect build output tree
         run: |
-          echo '=== ipk ==='
-          find bin/packages -name 'kmod-fuse_*.ipk' -print
+          echo '=== kernel source dirs ==='
+          find build_dir -maxdepth 3 -type d -name 'linux-*' 2>/dev/null
+          echo '=== fuse.ko candidates ==='
+          find build_dir -name 'fuse.ko' -print
+          echo '=== kmod-fuse packages ==='
+          find bin -name 'kmod-fuse-*' \( -name '*.apk' -o -name '*.ipk' \) -print
 
-          KO=$(find build_dir/linux-* -path '*fs/fuse/fuse.ko' | head -1)
+      - name: Locate ko and package, verify vermagic
+        run: |
+          set -e
+          # 内核源码树实测为 build_dir/target-aarch64_cortex-a53_musl/linux-qualcommax_ipq60xx/
+          # fuse.ko 在其下 fs/fuse/fuse.ko；全树兜底，避免前缀 glob 不匹配
+          KO=$(find build_dir -name 'fuse.ko' -path '*fs/fuse/fuse.ko' | head -1)
+          [ -z "$KO" ] && KO=$(find build_dir -name 'fuse.ko' | head -1)
           echo "KO=$KO"
           if [ -z "$KO" ]; then
-            echo 'fuse.ko not found'
+            echo 'fuse.ko not found；dump build_dir/fs 与 bin 结构：'
+            find build_dir -maxdepth 6 -path '*fs/fuse*' -print || true
+            find bin -maxdepth 4 -type d -print || true
             exit 1
           fi
 
-          echo '=== modinfo ==='
+          # 本版 OpenWrt 用 apk-tools v3，产物为 .apk（不是 .ipk）；兼容两种后缀兜底
+          PKG=$(find bin -name 'kmod-fuse-*' \( -name '*.apk' -o -name '*.ipk' \) | head -1)
+          echo "PKG=$PKG"
+
+          echo '=== modinfo ko ==='
           modinfo "$KO" | grep -E 'filename|vermagic|depends|name|author|license' || true
 
           # 强校验：vermagic 必须匹配现网内核，否则判失败、不上传不兼容包
@@ -111,22 +151,25 @@ jobs:
             *) echo "vermagic 不匹配 6.12.93 SMP mod_unload aarch64，终止"; exit 1 ;;
           esac
 
-          # 留存 ko 路径供后续上传
-          echo "KO_PATH=$KO" >> "$GITHUB_ENV"
+          # 留存 ko / 包路径供后续上传（用绝对路径，规避 artifact 相对根目录解析）
+          echo "KO_PATH=$PWD/$KO" >> "$GITHUB_ENV"
+          [ -n "$PKG" ] && echo "PKG_PATH=$PWD/$PKG" >> "$GITHUB_ENV"
 
-      - name: Upload kmod-fuse ipk artifact
+      - name: Upload kmod-fuse artifact
         uses: actions/upload-artifact@v4
         with:
           name: kmod-fuse-ipq60xx-6.12.93
           path: |
-            bin/packages/aarch64_cortex-a53/base/kmod-fuse_*.ipk
+            src/bin/**/kmod-fuse-*.apk
+            src/bin/**/kmod-fuse-*.ipk
             ${{ env.KO_PATH }}
           if-no-files-found: error
           retention-days: 14
 
-# 备注（工具链版本差异，不影响本次出包）：
+# 备注（工具链已对齐现网线，但仍需实测）：
 # - 现网 BleachWrt：GCC 13.3.0 / Binutils 2.42，内核 6.12.93，ABI 哈希 b2cb1feb…
-# - 本提交 main 默认：GCC 14.3.0 / Binutils 2.44（可选 13.4.0 / 15.2.0）
+# - 本 workflow 通过 toolchain-port 叠加 2410 线 GCC 13.3.0 / Binutils 2.42 定义与补丁。
 # - 模块加载校验 vermagic（不含 GCC 小版本）、depends、符号 CRC；CRC 由内核源码 + .config 决定。
+#   注意 main/2410 默认 CONFIG_MODVERSIONS 关闭（无 CRC 比对）、MODULE_FORCE_LOAD 关闭。
 #   即使 vermagic 通过，仍需在路由器侧 insmod 验证；若报 invalid module format 或
 #   "disagrees about version of symbol"，即符号 CRC / ABI 不一致，此包不可用。
