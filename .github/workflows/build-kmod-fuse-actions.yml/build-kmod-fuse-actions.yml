@@ -1,0 +1,132 @@
+name: build-kmod-fuse-ipq60xx
+
+# 触发方式二选一：
+#   1) 手动：仓库 → Actions → 本 workflow → Run workflow
+#   2) 推送 tag：git tag build-fuse-1 && git push origin build-fuse-1
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - 'build-fuse-*'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 360
+
+    steps:
+      - name: Checkout OpenWrt pinned 6.12.93 commit
+        uses: actions/checkout@v4
+        with:
+          # 直接拉官方 openwrt/openwrt 固定提交，避免 fork 缺历史提交
+          repository: openwrt/openwrt
+          ref: 312116bda99988dc62d5b656b1fbdbbbadc2a2fa
+          fetch-depth: 1
+
+      - name: Free runner disk space
+        run: |
+          sudo rm -rf /opt/ghc /usr/share/dotnet /usr/local/lib/android /opt/hostedtoolcache/CodeQL || true
+          df -h
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            bash bison bzip2 build-essential clang diffutils file flex gawk \
+            gcc-multilib gettext git libelf-dev libncurses-dev libssl-dev \
+            libtinfo-dev libxml-parser-perl libz-dev pkg-config python3 \
+            quilt rsync swig texinfo unzip wget zlib1g-dev
+
+      - name: Cache OpenWrt download cache
+        uses: actions/cache@v4
+        with:
+          path: dl
+          key: openwrt-dl-ipq60xx-6.12.93
+          restore-keys: |
+            openwrt-dl-ipq60xx-
+
+      - name: Update and install feeds
+        run: |
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a || true
+
+      - name: Write .config for RE-CS-02 and kmod-fuse
+        run: |
+          cat > .config <<'EOF'
+          CONFIG_TARGET_qualcommax=y
+          CONFIG_TARGET_qualcommax_ipq60xx=y
+          CONFIG_TARGET_qualcommax_ipq60xx_DEVICE_jdcloud_re-cs-02=y
+          CONFIG_TARGET_PROFILE="DEVICE_jdcloud_re-cs-02"
+          CONFIG_PACKAGE_kmod-fuse=m
+          EOF
+          make defconfig
+
+          echo '=== 关键配置核对 ==='
+          grep -E 'CONFIG_TARGET_qualcommax_ipq60xx_DEVICE_jdcloud_re-cs-02|CONFIG_TARGET_PROFILE|CONFIG_PACKAGE_kmod-fuse|CONFIG_TARGET_ARCH_PACKAGES|CONFIG_GCC_VERSION|CONFIG_BINUTILS_VERSION' .config
+
+      - name: Download source packages
+        run: make download -j2
+
+      - name: Build host tools
+        run: make tools/compile -j2 V=s
+
+      - name: Build cross toolchain
+        run: make toolchain/compile -j2 V=s
+
+      - name: Build target kernel tree
+        run: make target/linux/compile -j2 V=s
+
+      - name: Build kmod-fuse (kernel module feed)
+        run: |
+          # kmod-fuse 归属 package/kernel/linux 这个 feed，没有独立包目录
+          make package/kernel/linux/compile -j2 V=s
+
+      - name: Locate ko and ipk, verify vermagic
+        run: |
+          echo '=== ipk ==='
+          find bin/packages -name 'kmod-fuse_*.ipk' -print
+
+          KO=$(find build_dir/linux-* -path '*fs/fuse/fuse.ko' | head -1)
+          echo "KO=$KO"
+          if [ -z "$KO" ]; then
+            echo 'fuse.ko not found'
+            exit 1
+          fi
+
+          echo '=== modinfo ==='
+          modinfo "$KO" | grep -E 'filename|vermagic|depends|name|author|license' || true
+
+          # 强校验：vermagic 必须匹配现网内核，否则判失败、不上传不兼容包
+          VERMAGIC=$(modinfo "$KO" | sed -n 's/^vermagic:\s*//p')
+          echo "VERMAGIC=$VERMAGIC"
+          case "$VERMAGIC" in
+            *"6.12.93 SMP mod_unload aarch64"*) echo 'vermagic OK' ;;
+            *) echo "vermagic 不匹配 6.12.93 SMP mod_unload aarch64，终止"; exit 1 ;;
+          esac
+
+          # 留存 ko 路径供后续上传
+          echo "KO_PATH=$KO" >> "$GITHUB_ENV"
+
+      - name: Upload kmod-fuse ipk artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: kmod-fuse-ipq60xx-6.12.93
+          path: |
+            bin/packages/aarch64_cortex-a53/base/kmod-fuse_*.ipk
+            ${{ env.KO_PATH }}
+          if-no-files-found: error
+          retention-days: 14
+
+# 备注（工具链版本差异，不影响本次出包）：
+# - 现网 BleachWrt：GCC 13.3.0 / Binutils 2.42，内核 6.12.93，ABI 哈希 b2cb1feb…
+# - 本提交 main 默认：GCC 14.3.0 / Binutils 2.44（可选 13.4.0 / 15.2.0）
+# - 模块加载校验 vermagic（不含 GCC 小版本）、depends、符号 CRC；CRC 由内核源码 + .config 决定。
+#   即使 vermagic 通过，仍需在路由器侧 insmod 验证；若报 invalid module format 或
+#   "disagrees about version of symbol"，即符号 CRC / ABI 不一致，此包不可用。
