@@ -41,7 +41,11 @@ jobs:
           path: src
 
       - name: Apply toolchain port (GCC 13.3.0 / Binutils 2.42)
+        # 覆盖 defaults 的 working-directory: src，本步需从 workspace 根引用 fork/ 与 src/
+        working-directory: ${{ github.workspace }}
         run: |
+          echo '=== workspace ==='; ls -la "$GITHUB_WORKSPACE" || true
+          echo '=== fork ==='; ls -la "$GITHUB_WORKSPACE/fork" || true
           # 解压 2410 线工具链：GCC 13.3.0、Binutils 2.42（版本定义/hash/补丁）
           tar xzf fork/toolchain-port.tar.gz -C src/toolchain --strip-components=1
           echo '=== 移植后版本核对 ==='
