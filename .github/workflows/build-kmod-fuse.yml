@@ -144,7 +144,7 @@ jobs:
           echo '=== fuse.ko candidates ==='
           find build_dir -name 'fuse.ko' -print
           echo '=== kmod-fuse packages ==='
-          find bin -name 'kmod-fuse-*' \( -name '*.apk' -o -name '*.ipk' \) -print
+          find bin -name 'kmod-fuse*' \( -name '*.apk' -o -name '*.ipk' \) -print
 
       - name: Locate ko and package, verify kernel version
         run: |
@@ -161,7 +161,7 @@ jobs:
           fi
 
           # Legacy opkg build, product is .ipk (accept both suffixes defensively)
-          PKG=$(find bin -name 'kmod-fuse-*' \( -name '*.ipk' -o -name '*.apk' \) | head -1)
+          PKG=$(find bin -name 'kmod-fuse*' \( -name '*.ipk' -o -name '*.apk' \) | head -1)
           echo "PKG=$PKG"
 
           # OpenWrt default CONFIG_MODULE_STRIPPED=y: modpost does not write
@@ -195,6 +195,9 @@ jobs:
             if [ -z "$PKG_KO" ]; then
               echo 'no ko inside ipk; list package tree:'; find /tmp/kmod-extract -print || true; exit 1
             fi
+            echo '=== ipk control ==='
+            CTRL=$(find /tmp/kmod-extract -maxdepth 2 -name control | head -1)
+            [ -n "$CTRL" ] && grep -iE 'Package|Version|Depends|Architecture|Provides' "$CTRL" || true
             echo '=== modinfo ko inside ipk ==='
             modinfo "$PKG_KO" | grep -E 'filename|alias|vermagic|depends|name|author|license|arch' || true
             # Functional alias must exist: fuse device table
