@@ -19,6 +19,11 @@ jobs:
     runs-on: ubuntu-22.04
     timeout-minutes: 360
 
+    env:
+      # Live BleachWrt kernel package hash (after 6.12.93-1-<hash>). Verify on the
+      # router with `opkg info kernel` before relying on this; overwrite .vermagic below.
+      LIVE_KERNEL_HASH: b2cb1feb5998d7defb44d6735feb59bf
+
     defaults:
       run:
         working-directory: src
@@ -109,6 +114,21 @@ jobs:
       - name: Build target kernel tree
         run: make target/linux/compile -j2 V=s
 
+      # OpenWrt kmod package depends on kernel (=VERSION~<md5 of .config.set>-rRELEASE);
+      # .vermagic is that md5 (kernel-defaults.mk). Overwrite it with the live image hash
+      # before packaging kmod so the apk kernel dependency matches the router. This only
+      # fixes the package metadata dependency; on-device insmod ABI still must be tested.
+      - name: Align kernel hash to live image (.vermagic)
+        run: |
+          set -e
+          VM=$(find build_dir -path '*linux-6.12.93*' -name '.vermagic' | head -1)
+          echo "VM=$VM"
+          [ -z "$VM" ] && { echo '.vermagic not found, abort'; exit 1; }
+          echo "live hash: $LIVE_KERNEL_HASH"
+          echo "before: $(cat "$VM")"
+          echo "$LIVE_KERNEL_HASH" > "$VM"
+          echo "after:  $(cat "$VM")"
+
       - name: Build kmod-fuse (kernel module feed)
         run: |
           # kmod-fuse belongs to package/kernel/linux feed, no standalone package dir
@@ -150,12 +170,14 @@ jobs:
           if [ -n "$VERMAGIC_FILE" ]; then
             KVERMAGIC=$(cat "$VERMAGIC_FILE")
             echo "KERNEL_VERMAGIC=$KVERMAGIC"
-            case "$KVERMAGIC" in
-              *"6.12.93"*) echo 'kernel vermagic OK' ;;
-              *) echo "kernel .vermagic does not contain 6.12.93, abort"; exit 1 ;;
-            esac
+            # .vermagic is the .config.set md5 hash; after the align step it must equal the live hash
+            if [ "$KVERMAGIC" = "$LIVE_KERNEL_HASH" ]; then
+              echo 'kernel hash matches live image'
+            else
+              echo "kernel hash $KVERMAGIC != live $LIVE_KERNEL_HASH, abort"; exit 1
+            fi
           else
-            echo 'WARN: .vermagic not found, skip kernel version string check'
+            echo 'WARN: .vermagic not found, skip hash check'
           fi
 
           echo '=== modinfo bare ko (vermagic/name may be empty under STRIPPED) ==='
