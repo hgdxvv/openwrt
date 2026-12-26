@@ -96,6 +96,9 @@ jobs:
           CONFIG_TARGET_qualcommax_ipq60xx_DEVICE_jdcloud_re-cs-02=y
           CONFIG_TARGET_PROFILE="DEVICE_jdcloud_re-cs-02"
           CONFIG_PACKAGE_kmod-fuse=m
+          # Ship a legacy opkg .ipk (router only has /bin/opkg, no apk-tools v3)
+          # CONFIG_USE_APK is not set
+          CONFIG_PACKAGE_opkg=y
           EOF
           make defconfig
 
@@ -116,7 +119,7 @@ jobs:
 
       # OpenWrt kmod package depends on kernel (=VERSION~<md5 of .config.set>-rRELEASE);
       # .vermagic is that md5 (kernel-defaults.mk). Overwrite it with the live image hash
-      # before packaging kmod so the apk kernel dependency matches the router. This only
+      # before packaging kmod so the ipk kernel dependency matches the router. This only
       # fixes the package metadata dependency; on-device insmod ABI still must be tested.
       - name: Align kernel hash to live image (.vermagic)
         run: |
@@ -157,8 +160,8 @@ jobs:
             exit 1
           fi
 
-          # This OpenWrt uses apk-tools v3, product is .apk (not .ipk); accept both suffixes
-          PKG=$(find bin -name 'kmod-fuse-*' \( -name '*.apk' -o -name '*.ipk' \) | head -1)
+          # Legacy opkg build, product is .ipk (accept both suffixes defensively)
+          PKG=$(find bin -name 'kmod-fuse-*' \( -name '*.ipk' -o -name '*.apk' \) | head -1)
           echo "PKG=$PKG"
 
           # OpenWrt default CONFIG_MODULE_STRIPPED=y: modpost does not write
@@ -183,19 +186,19 @@ jobs:
           echo '=== modinfo bare ko (vermagic/name may be empty under STRIPPED) ==='
           modinfo "$KO" | grep -E 'filename|alias|vermagic|depends|name|author|license|arch' || true
 
-          # Unpack apk to inspect the final installed ko inside (apk is gzip tar)
+          # Unpack ipk to inspect the final installed ko inside (ipk is gzip tar)
           if [ -n "$PKG" ]; then
             rm -rf /tmp/kmod-extract && mkdir -p /tmp/kmod-extract
             tar -xzf "$PKG" -C /tmp/kmod-extract
             PKG_KO=$(find /tmp/kmod-extract -name '*.ko' | head -1)
             echo "PKG_KO=$PKG_KO"
             if [ -z "$PKG_KO" ]; then
-              echo 'no ko inside apk; list package tree:'; find /tmp/kmod-extract -print || true; exit 1
+              echo 'no ko inside ipk; list package tree:'; find /tmp/kmod-extract -print || true; exit 1
             fi
-            echo '=== modinfo ko inside apk ==='
+            echo '=== modinfo ko inside ipk ==='
             modinfo "$PKG_KO" | grep -E 'filename|alias|vermagic|depends|name|author|license|arch' || true
             # Functional alias must exist: fuse device table
-            modinfo "$PKG_KO" | grep -q 'devname:fuse' || { echo 'ko inside apk missing devname:fuse alias, abort'; exit 1; }
+            modinfo "$PKG_KO" | grep -q 'devname:fuse' || { echo 'ko inside ipk missing devname:fuse alias, abort'; exit 1; }
           fi
 
           # Keep absolute paths for later upload
